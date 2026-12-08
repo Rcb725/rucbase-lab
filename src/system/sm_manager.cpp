@@ -11,10 +11,13 @@
 #include <system_error>
 #include <utility>
 
+#include <unistd.h>
+
 #include "common/context.h"
 #include "common/wire_result.h"
 #include "index/index_manager.h"
 #include "record/rm_manager.h"
+#include "record/rm_scan.h"
 #include "storage/buffer_pool_manager.h"
 #include "storage/disk_manager.h"
 
@@ -125,8 +128,61 @@ void SmManager::drop_db(const std::string& db_name) {
 }
 
 void SmManager::open_db(const std::string& db_name) {
-    // TODO(Lab 3): 加载数据库元数据，并打开所有表文件和索引文件。
-    throw NotImplementedError("SmManager::open_db (Lab 3)");
+    if (!db_.name_.empty() || !fhs_.empty() || !indexes_.empty()) {
+        throw InternalError("a database is already open: " + db_.name_);
+    }
+
+    const fs::path db_path = database_path(db_name);
+    if (!fs::is_directory(db_path) || !fs::is_regular_file(db_path / DB_META_NAME)) {
+        throw DatabaseNotFoundError(db_name);
+    }
+
+    const fs::path parent_path = fs::current_path();
+    DbMeta loaded_db;
+    std::unordered_map<std::string, std::unique_ptr<RmFileHandle>> loaded_handles;
+    std::unordered_map<std::string, std::unique_ptr<BPlusTree>> loaded_indexes;
+
+    try {
+        fs::current_path(db_path);
+
+        std::ifstream input(DB_META_NAME);
+        if (!input) {
+            throw InternalError("cannot open database metadata: " + std::string(DB_META_NAME));
+        }
+        input >> loaded_db;
+        if (!input || loaded_db.name_ != db_name) {
+            throw InternalError("database metadata does not match directory: " + db_name);
+        }
+
+        for (const auto& [tab_name, tab] : loaded_db.tabs_) {
+            loaded_handles.emplace(tab_name, rm_manager_->open_file(tab.name));
+        }
+        for (const auto& [tab_name, tab] : loaded_db.tabs_) {
+            for (const auto& index : tab.indexes) {
+                const std::string index_name = index_manager_->make_index_name(tab.name, index.cols);
+                loaded_indexes.emplace(index_name, index_manager_->open_index(tab.name, index.cols));
+            }
+        }
+    } catch (...) {
+        for (const auto& [_, index] : loaded_indexes) {
+            try {
+                index_manager_->close_index(index.get());
+            } catch (...) {
+            }
+        }
+        for (const auto& [_, handle] : loaded_handles) {
+            try {
+                rm_manager_->close_file(handle.get());
+            } catch (...) {
+            }
+        }
+        fs::current_path(parent_path);
+        throw;
+    }
+
+    db_ = std::move(loaded_db);
+    fhs_ = std::move(loaded_handles);
+    indexes_ = std::move(loaded_indexes);
 }
 
 void SmManager::flush_meta() const { write_meta_file(DB_META_NAME, db_); }
@@ -134,8 +190,22 @@ void SmManager::flush_meta() const { write_meta_file(DB_META_NAME, db_); }
 void SmManager::show_database(Context* context) const { set_string_result(context, {"Database"}, {{db_.name_}}); }
 
 void SmManager::close_db() {
-    // TODO(Lab 3): 刷盘并关闭所有表、索引和数据库元数据。
-    throw NotImplementedError("SmManager::close_db (Lab 3)");
+    if (db_.name_.empty()) {
+        throw InternalError("no database is open");
+    }
+
+    flush_meta();
+    for (const auto& [_, index] : indexes_) {
+        index_manager_->close_index(index.get());
+    }
+    for (const auto& [_, handle] : fhs_) {
+        rm_manager_->close_file(handle.get());
+    }
+
+    indexes_.clear();
+    fhs_.clear();
+    db_ = DbMeta{};
+    fs::current_path("..");
 }
 
 void SmManager::show_tables(Context* context) {
@@ -237,26 +307,156 @@ void SmManager::create_table(const std::string& tab_name, const std::vector<ColD
 }
 
 void SmManager::drop_table(const std::string& tab_name, Context* context) {
-    // TODO(Lab 3): 删除表的索引、记录文件、句柄和元数据。
-    throw NotImplementedError("SmManager::drop_table (Lab 3)");
+    (void)context;
+    if (!db_.is_table(tab_name)) {
+        throw TableNotFoundError(tab_name);
+    }
+
+    const auto handle = fhs_.find(tab_name);
+    if (handle == fhs_.end()) {
+        throw InternalError("record handle not found for table: " + tab_name);
+    }
+
+    const TabMeta& tab = db_.get_table(tab_name);
+    for (const auto& index : tab.indexes) {
+        const std::string index_name = index_manager_->make_index_name(tab_name, index.cols);
+        const auto index_handle = indexes_.find(index_name);
+        if (index_handle == indexes_.end()) {
+            throw InternalError("index handle not found: " + index_name);
+        }
+        index_manager_->close_index(index_handle->second.get());
+        indexes_.erase(index_handle);
+        index_manager_->destroy_index(tab_name, index.cols);
+    }
+
+    rm_manager_->close_file(handle->second.get());
+    fhs_.erase(handle);
+    rm_manager_->destroy_file(tab_name);
+
+    DbMeta next_db = db_;
+    next_db.tabs_.erase(tab_name);
+    write_meta_file(DB_META_NAME, next_db);
+    db_ = std::move(next_db);
 }
 
 void SmManager::create_index(const std::string& tab_name,
                              const std::vector<std::string>& col_names,
-                             [[maybe_unused]] bool unique,
+                             bool unique,
                              Context* context) {
-    // TODO(Lab 3): 用 IndexMeta::make(表, 列, unique) 构造定义，再交给 IndexManager::create_index。
-    // 表中已有的记录也要插入新索引。若声明了 UNIQUE 而已有数据存在重复 key，
-    // 建索引应失败：清理已创建的索引文件和句柄，不修改元数据，再把异常抛给上层。
-    throw NotImplementedError("SmManager::create_index (Lab 3)");
+    const TabMeta& tab = db_.get_table(tab_name);
+    if (col_names.empty() || tab.is_index(col_names)) {
+        throw IndexExistsError(tab_name, col_names);
+    }
+
+    std::vector<ColMeta> columns;
+    columns.reserve(col_names.size());
+    for (const auto& col_name : col_names) {
+        const auto column = tab.get_col(col_name);
+        if (std::ranges::find_if(columns, [&](const ColMeta& col) { return col.name == col_name; }) != columns.end()) {
+            throw ColumnExistsError(col_name);
+        }
+        columns.push_back(*column);
+    }
+
+    const IndexMeta index = IndexMeta::make(tab_name, std::move(columns), unique);
+    const std::string index_name = index_manager_->make_index_name(tab_name, index.cols);
+    if (index_manager_->exists(tab_name, index.cols)) {
+        throw IndexExistsError(tab_name, col_names);
+    }
+
+    std::unique_ptr<BPlusTree> index_handle;
+    try {
+        index_manager_->create_index(index);
+        index_handle = index_manager_->open_index(tab_name, index.cols);
+
+        Transaction* transaction = context == nullptr ? nullptr : context->transaction();
+        RmFileHandle* file_handle = fhs_.at(tab_name).get();
+        for (RmScan scan(file_handle); !scan.is_end(); scan.next()) {
+            auto record = file_handle->get_record(scan.rid(), context);
+            const auto key = index.make_key(record->data);
+            index_handle->insert_entry(key.data(), scan.rid(), transaction);
+        }
+
+        DbMeta next_db = db_;
+        TabMeta& next_tab = next_db.tabs_.at(tab_name);
+        next_tab.indexes.push_back(index);
+        for (auto& column : next_tab.cols) {
+            if (std::ranges::find(col_names, column.name) != col_names.end()) {
+                column.index = true;
+            }
+        }
+        indexes_.emplace(index_name, std::move(index_handle));
+        write_meta_file(DB_META_NAME, next_db);
+        db_ = std::move(next_db);
+    } catch (...) {
+        if (auto created = indexes_.find(index_name); created != indexes_.end()) {
+            try {
+                index_manager_->close_index(created->second.get());
+            } catch (...) {
+            }
+            indexes_.erase(created);
+        } else if (index_handle) {
+            try {
+                index_manager_->close_index(index_handle.get());
+            } catch (...) {
+            }
+        }
+        try {
+            if (index_manager_->exists(tab_name, index.cols)) {
+                index_manager_->destroy_index(tab_name, index.cols);
+            }
+        } catch (...) {
+        }
+        throw;
+    }
 }
 
 void SmManager::drop_index(const std::string& tab_name, const std::vector<std::string>& col_names, Context* context) {
-    // TODO(Lab 3): 关闭并删除索引，同时维护索引元数据。
-    throw NotImplementedError("SmManager::drop_index (Lab 3)");
+    const TabMeta& tab = db_.get_table(tab_name);
+    const IndexMeta& index = *tab.get_index_meta(col_names);
+    drop_index(tab_name, index.cols, context);
 }
 
 void SmManager::drop_index(const std::string& tab_name, const std::vector<ColMeta>& cols, Context* context) {
-    // TODO(Lab 3): 与按字段名删除索引的重载共享核心逻辑。
-    throw NotImplementedError("SmManager::drop_index (Lab 3)");
+    (void)context;
+    const TabMeta& tab = db_.get_table(tab_name);
+    std::vector<std::string> names;
+    names.reserve(cols.size());
+    for (const auto& col : cols) {
+        names.push_back(col.name);
+    }
+    (void)tab.get_index_meta(names);
+
+    const std::string index_name = index_manager_->make_index_name(tab_name, cols);
+    const auto index_handle = indexes_.find(index_name);
+    if (index_handle == indexes_.end()) {
+        throw IndexNotFoundError(tab_name, names);
+    }
+
+    index_manager_->close_index(index_handle->second.get());
+    indexes_.erase(index_handle);
+    index_manager_->destroy_index(tab_name, cols);
+
+    DbMeta next_db = db_;
+    TabMeta& next_tab = next_db.tabs_.at(tab_name);
+    const auto position = std::ranges::find_if(next_tab.indexes, [&](const IndexMeta& index) {
+        return index.cols.size() == cols.size() &&
+               std::ranges::equal(index.cols, cols, [](const ColMeta& lhs, const ColMeta& rhs) {
+                   return lhs.name == rhs.name;
+               });
+    });
+    if (position == next_tab.indexes.end()) {
+        throw IndexNotFoundError(tab_name, names);
+    }
+    next_tab.indexes.erase(position);
+    for (auto& column : next_tab.cols) {
+        column.index = false;
+    }
+    for (const auto& index : next_tab.indexes) {
+        for (const auto& index_column : index.cols) {
+            next_tab.get_col(index_column.name)->index = true;
+        }
+    }
+    write_meta_file(DB_META_NAME, next_db);
+    db_ = std::move(next_db);
 }

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <utility>
@@ -12,6 +13,7 @@
 #include "common/defs.h"
 #include "common/errors.h"
 #include "executor_abstract.h"
+#include "executor_utils.h"
 #include "record/rm_defs.h"
 #include "system/sm_meta.h"
 
@@ -28,6 +30,8 @@ private:
     bool is_desc_;                            // 是否降序
     // 提示：排序算子需要先读完子算子的全部输出，再按顺序返回。
     // 请自行添加保存记录和迭代位置所需的成员。
+    std::vector<std::unique_ptr<RmRecord>> records_;
+    size_t position_ = 0;
 
 public:
     SortExecutor(std::unique_ptr<AbstractExecutor> prev, const TabCol& sel_cols, bool is_desc) {
@@ -36,11 +40,43 @@ public:
         is_desc_ = is_desc;
     }
 
-    void begin_tuple() override { throw NotImplementedError("SortExecutor::begin_tuple"); }
+    void begin_tuple() override {
+        records_.clear();
+        position_ = 0;
+        prev_->begin_tuple();
+        while (!prev_->is_end()) {
+            records_.push_back(prev_->next());
+            prev_->next_tuple();
+        }
 
-    void next_tuple() override { throw NotImplementedError("SortExecutor::next_tuple"); }
+        std::stable_sort(records_.begin(), records_.end(), [&](const auto& lhs, const auto& rhs) {
+            const int comparison = executor_utils::compare_fields(lhs->data + sort_col_.offset, sort_col_.len,
+                                                                  sort_col_.type, rhs->data + sort_col_.offset,
+                                                                  sort_col_.len);
+            return is_desc_ ? comparison > 0 : comparison < 0;
+        });
+    }
 
-    std::unique_ptr<RmRecord> next() override { throw NotImplementedError("SortExecutor::next"); }
+    void next_tuple() override {
+        if (position_ < records_.size()) {
+            ++position_;
+        }
+    }
+
+    std::unique_ptr<RmRecord> next() override {
+        if (is_end()) {
+            throw InternalError("SortExecutor::next called after the end");
+        }
+        return std::make_unique<RmRecord>(*records_[position_]);
+    }
+
+    bool is_end() const override { return position_ >= records_.size(); }
+
+    size_t tuple_len() const override { return prev_->tuple_len(); }
+
+    const std::vector<ColMeta>& cols() const override { return prev_->cols(); }
+
+    ColMeta get_col_offset(const TabCol& target) override { return *get_col(cols(), target); }
 
     Rid& rid() override { return abstract_rid_; }
 };

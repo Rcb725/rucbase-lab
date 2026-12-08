@@ -14,8 +14,10 @@
 #include "common/defs.h"
 #include "common/errors.h"
 #include "executor_abstract.h"
+#include "executor_utils.h"
 #include "record/rm_defs.h"
 #include "record/rm_file_handle.h"
+#include "record/rm_scan.h"
 #include "system/sm_manager.h"
 #include "system/sm_meta.h"
 
@@ -32,6 +34,19 @@ private:
     std::unique_ptr<RecScan> scan_;  // table_iterator
 
     SmManager* sm_manager_;
+
+    void find_next_match() {
+        while (scan_ != nullptr && !scan_->is_end()) {
+            const Rid current_rid = scan_->rid();
+            auto record = fh_->get_record(current_rid, context_);
+            if (executor_utils::conditions_hold(record->data, cols_, fed_conds_)) {
+                rid_ = current_rid;
+                return;
+            }
+            scan_->next();
+        }
+        rid_ = {.page_no = INVALID_PAGE_ID, .slot_no = -1};
+    }
 
 public:
     SeqScanExecutor(SmManager* sm_manager, std::string tab_name, std::vector<Condition> conds, Context* context) {
@@ -52,28 +67,42 @@ public:
      * @brief 构建表迭代器scan_,并开始迭代扫描,直到扫描到第一个满足谓词条件的元组停止,并赋值给rid_
      *
      */
-    void begin_tuple() override { throw NotImplementedError("SeqScanExecutor::begin_tuple"); }
+    void begin_tuple() override {
+        scan_ = std::make_unique<RmScan>(fh_);
+        find_next_match();
+    }
 
     /**
      * @brief 从当前scan_指向的记录开始迭代扫描,直到扫描到第一个满足谓词条件的元组停止,并赋值给rid_
      *
      */
-    void next_tuple() override { throw NotImplementedError("SeqScanExecutor::next_tuple"); }
+    void next_tuple() override {
+        if (scan_ == nullptr || scan_->is_end()) {
+            return;
+        }
+        scan_->next();
+        find_next_match();
+    }
 
     /**
      * @brief 返回下一个满足扫描条件的记录
      *
      * @return std::unique_ptr<RmRecord>
      */
-    std::unique_ptr<RmRecord> next() override { throw NotImplementedError("SeqScanExecutor::next"); }
-
-    size_t tuple_len() const override { throw NotImplementedError("Lab 3 sequential scan executor"); }
-
-    const std::vector<ColMeta>& cols() const override { throw NotImplementedError("Lab 3 sequential scan executor"); }
-
-    ColMeta get_col_offset(const TabCol& target) override {
-        throw NotImplementedError("Lab 3 sequential scan executor");
+    std::unique_ptr<RmRecord> next() override {
+        if (is_end()) {
+            throw InternalError("SeqScanExecutor::next called after the end");
+        }
+        return fh_->get_record(rid_, context_);
     }
+
+    size_t tuple_len() const override { return len_; }
+
+    const std::vector<ColMeta>& cols() const override { return cols_; }
+
+    bool is_end() const override { return scan_ == nullptr || scan_->is_end(); }
+
+    ColMeta get_col_offset(const TabCol& target) override { return *get_col(cols_, target); }
 
     Rid& rid() override { return rid_; }
 };

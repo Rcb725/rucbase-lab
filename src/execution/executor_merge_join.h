@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <utility>
@@ -13,6 +14,7 @@
 #include "common/defs.h"
 #include "common/errors.h"
 #include "executor_abstract.h"
+#include "executor_utils.h"
 #include "record/rm_defs.h"
 #include "system/sm_meta.h"
 
@@ -37,6 +39,115 @@ private:
     ColMeta right_key_;                      // 连接键在右孩子记录中的位置
     std::vector<Condition> residual_conds_;  // 其余连接条件，在连接键相等后继续检查
     // 请自行添加归并过程所需的状态。
+
+    struct InputState {
+        std::unique_ptr<RmRecord> next_record;
+        std::vector<std::unique_ptr<RmRecord>> group;
+        size_t group_position = 0;
+    };
+
+    InputState left_state_;
+    InputState right_state_;
+    std::unique_ptr<RmRecord> current_output_;
+
+    static void load_next(InputState& state, AbstractExecutor& child) {
+        if (state.next_record == nullptr && !child.is_end()) {
+            state.next_record = child.next();
+        }
+    }
+
+    int compare_keys(const RmRecord& left_record,
+                     const ColMeta& left_key,
+                     const RmRecord& right_record,
+                     const ColMeta& right_key) const {
+        if (left_key.type != right_key.type) {
+            throw InternalError("merge join key types differ");
+        }
+        return executor_utils::compare_fields(left_record.data + left_key.offset, left_key.len, left_key.type,
+                                              right_record.data + right_key.offset, right_key.len);
+    }
+
+    int compare_keys(const RmRecord& left_record, const RmRecord& right_record) const {
+        return compare_keys(left_record, left_key_, right_record, right_key_);
+    }
+
+    /** @brief 消费一个完整键分组，并把下一条尚未处理的记录留在 next_record 中。 */
+    void load_group(InputState& state, AbstractExecutor& child, bool is_left) {
+        state.group.clear();
+        state.group_position = 0;
+        load_next(state, child);
+        if (state.next_record == nullptr) {
+            return;
+        }
+
+        state.group.push_back(std::move(state.next_record));
+        child.next_tuple();
+        while (!child.is_end()) {
+            auto candidate = child.next();
+            const int comparison =
+                is_left ? compare_keys(*candidate, left_key_, *state.group.front(), left_key_)
+                        : compare_keys(*state.group.front(), right_key_, *candidate, right_key_);
+            if (comparison != 0) {
+                state.next_record = std::move(candidate);
+                break;
+            }
+            state.group.push_back(std::move(candidate));
+            child.next_tuple();
+        }
+    }
+
+    /** @brief 找到一个左右键相等、尚未被消费的分组对。 */
+    bool prepare_matching_groups() {
+        while (true) {
+            if (left_state_.group.empty()) {
+                load_group(left_state_, *left_, true);
+            }
+            if (right_state_.group.empty()) {
+                load_group(right_state_, *right_, false);
+            }
+            if (left_state_.group.empty() || right_state_.group.empty()) {
+                return false;
+            }
+
+            const int comparison = compare_keys(*left_state_.group.front(), *right_state_.group.front());
+            if (comparison < 0) {
+                left_state_.group.clear();
+                continue;
+            }
+            if (comparison > 0) {
+                right_state_.group.clear();
+                continue;
+            }
+            return true;
+        }
+    }
+
+    /** @brief 在当前等键分组中生成下一个满足附加条件的笛卡尔组合。 */
+    void find_next_output() {
+        current_output_.reset();
+        while (prepare_matching_groups()) {
+            while (left_state_.group_position < left_state_.group.size()) {
+                while (right_state_.group_position < right_state_.group.size()) {
+                    const RmRecord& left_record = *left_state_.group[left_state_.group_position];
+                    const RmRecord& right_record = *right_state_.group[right_state_.group_position];
+                    ++right_state_.group_position;
+
+                    auto joined = std::make_unique<RmRecord>(static_cast<int>(len_));
+                    std::memcpy(joined->data, left_record.data, left_->tuple_len());
+                    std::memcpy(joined->data + left_->tuple_len(), right_record.data, right_->tuple_len());
+                    if (executor_utils::conditions_hold(joined->data, cols_, residual_conds_)) {
+                        current_output_ = std::move(joined);
+                        return;
+                    }
+                }
+                ++left_state_.group_position;
+                right_state_.group_position = 0;
+            }
+
+            left_state_.group.clear();
+            right_state_.group.clear();
+        }
+    }
 
 public:
     /**
@@ -65,11 +176,37 @@ public:
         residual_conds_.assign(std::make_move_iterator(conds.begin() + 1), std::make_move_iterator(conds.end()));
     }
 
-    void begin_tuple() override { throw NotImplementedError("MergeJoinExecutor::begin_tuple"); }
+    void begin_tuple() override {
+        left_state_ = InputState{};
+        right_state_ = InputState{};
+        current_output_.reset();
+        left_->begin_tuple();
+        right_->begin_tuple();
+        load_next(left_state_, *left_);
+        load_next(right_state_, *right_);
+        find_next_output();
+    }
 
-    void next_tuple() override { throw NotImplementedError("MergeJoinExecutor::next_tuple"); }
+    void next_tuple() override {
+        if (!is_end()) {
+            find_next_output();
+        }
+    }
 
-    std::unique_ptr<RmRecord> next() override { throw NotImplementedError("MergeJoinExecutor::next"); }
+    std::unique_ptr<RmRecord> next() override {
+        if (is_end()) {
+            throw InternalError("MergeJoinExecutor::next called after the end");
+        }
+        return std::make_unique<RmRecord>(*current_output_);
+    }
+
+    bool is_end() const override { return current_output_ == nullptr; }
+
+    size_t tuple_len() const override { return len_; }
+
+    const std::vector<ColMeta>& cols() const override { return cols_; }
+
+    ColMeta get_col_offset(const TabCol& target) override { return *get_col(cols_, target); }
 
     Rid& rid() override { return abstract_rid_; }
 };
